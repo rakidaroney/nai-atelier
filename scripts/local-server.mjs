@@ -10,6 +10,7 @@ import { requestDesktopArtistSampleFile } from './artist-samples.mjs';
 import { getLanUrls, LOCAL_LAUNCHER_PORT, prepareLocalServerLaunch } from './local-server-runtime.mjs';
 
 const IS_WINDOWS = platform() === 'win32';
+const IS_MACOS = platform() === 'darwin';
 const IS_TERMUX = process.env.TERMUX_VERSION || existsSync('/data/data/com.termux');
 const PACKAGED = process.env.NAI_PACKAGED === '1';
 const APP_ROOT = PACKAGED ? resolvePath(process.env.NAI_APP_ROOT) : process.cwd();
@@ -101,9 +102,33 @@ function normalizeProxyUrl(value) {
   return /^[a-z][a-z\d+.-]*:\/\//i.test(target) ? target : `http://${target}`;
 }
 
+function parseMacOsSystemProxy(output) {
+  const getValue = key => output.match(new RegExp(`^\\s*${key}\\s*:\\s*(.+)$`, 'm'))?.[1]?.trim() || '';
+  const formatHost = host => host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  if (getValue('HTTPSEnable') === '1') {
+    const host = getValue('HTTPSProxy');
+    const port = getValue('HTTPSPort');
+    if (host && port) return normalizeProxyUrl(`http://${formatHost(host)}:${port}`);
+  }
+  if (getValue('HTTPEnable') === '1') {
+    const host = getValue('HTTPProxy');
+    const port = getValue('HTTPPort');
+    if (host && port) return normalizeProxyUrl(`http://${formatHost(host)}:${port}`);
+  }
+  return '';
+}
+
 function getOutboundProxyUrl() {
   const environmentProxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
   if (environmentProxy) return normalizeProxyUrl(environmentProxy);
+  if (IS_MACOS) {
+    try {
+      const output = execSync('scutil --proxy', { encoding: 'utf8', timeout: 2000 });
+      return parseMacOsSystemProxy(output);
+    } catch {
+      return '';
+    }
+  }
   if (!IS_WINDOWS) return '';
   try {
     const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
@@ -432,6 +457,7 @@ async function startServer() {
   const wranglerEnv = resolveWranglerStartupEnv();
   const gatewayOutboundProxy = await resolveGatewayProxyUrl(outboundProxyUrl);
   const tagUpdateServer = startTagUpdateServer({ outboundProxyUrl: gatewayOutboundProxy });
+  console.log(`\x1b[90m网关出站代理: ${gatewayOutboundProxy || '直连'}\x1b[0m`);
   console.log(`\x1b[90mWrangler 出站代理: ${wranglerEnv.HTTPS_PROXY}（快速失败，跳过启动期外连检查与 npm 更新检查）\x1b[0m`);
   console.log(`\x1b[90mWrangler 调试日志: ${wranglerEnv.WRANGLER_LOG_PATH}（可通过环境变量 WRANGLER_LOG_PATH 覆盖）\x1b[0m`);
   // Tag 数据不再随仓库分发（上游未声明许可）：缺失时提示用户自行安装。

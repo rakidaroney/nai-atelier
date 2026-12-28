@@ -3,8 +3,11 @@ import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { resolve } from 'node:path';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
+  buildMacOsPixivSchemeAppleScript,
   buildPixivLoginUrl,
   buildTokenExchangeRequest,
   createPkcePair,
@@ -345,4 +348,68 @@ test('ensurePixivSchemeHandler 非 Windows 返回 false 且失败不抛出', asy
   const execFile = async () => { throw new Error('no reg'); };
   assert.equal(await ensurePixivSchemeHandler({ execFile, platform: 'linux' }), false);
   assert.equal(await ensurePixivSchemeHandler({ execFile, platform: 'win32', nodePath: 'C:\\node\\node.exe' }), false);
+  assert.equal(await ensurePixivSchemeHandler({ execFile, platform: 'darwin', nodePath: '/usr/local/bin/node', appPath: '/tmp/nonexistent-pixiv-handler.app' }), false);
+});
+
+test('macOS AppleScript 转义含空格与引号的路径并拒绝非本机网关', () => {
+  const lines = buildMacOsPixivSchemeAppleScript({
+    nodePath: "/opt/my 'node'/bin/node",
+    scriptPath: '/Users/a "b"/pixiv-scheme-handler.mjs',
+    gatewayOrigin: 'http://127.0.0.1:3010',
+  });
+  const source = lines.join('\n');
+  assert.match(source, /on open location this_URL/);
+  assert.match(source, /if this_URL starts with "pixiv:\/\/" then/);
+  assert.match(source, /quoted form of this_URL/);
+  assert.ok(source.includes(String.raw`'/opt/my '\\''node'\\''/bin/node'`));
+  assert.ok(source.includes(String.raw`'/Users/a \"b\"/pixiv-scheme-handler.mjs'`));
+  assert.ok(source.includes("'http://127.0.0.1:3010' </dev/null >/dev/null 2>&1 &"));
+  assert.throws(() => buildMacOsPixivSchemeAppleScript({ gatewayOrigin: 'https://evil.example/' }), /本机工坊/);
+});
+
+test('ensurePixivSchemeHandler 在 macOS 上生成 .app 并幂等注册', async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'nai-pixiv-macos-test-'));
+  const appPath = join(tempRoot, 'NAI Atelier Pixiv Handler.app');
+  const calls = [];
+  const execFile = async (command, args) => {
+    calls.push({ command, args });
+    if (command === '/usr/bin/osacompile') {
+      const outputIndex = args.indexOf('-o');
+      const targetApp = args[outputIndex + 1];
+      const { mkdir } = await import('node:fs/promises');
+      await mkdir(join(targetApp, 'Contents', 'Resources'), { recursive: true });
+    }
+    return '';
+  };
+  try {
+    const ok = await ensurePixivSchemeHandler({
+      execFile,
+      platform: 'darwin',
+      nodePath: '/usr/local/bin/node',
+      gatewayUrl: 'http://127.0.0.1:3010',
+      appPath,
+      lsregisterPath: '/mock/lsregister',
+    });
+    assert.equal(ok, true);
+    assert.equal(calls.filter(call => call.command === '/usr/bin/osacompile').length, 1);
+    assert.equal(calls.filter(call => call.command === '/usr/bin/plutil').length, 4);
+    assert.equal(calls.filter(call => call.command === '/usr/bin/codesign').length, 1);
+    assert.deepEqual(calls.at(-1), { command: '/mock/lsregister', args: ['-f', appPath] });
+    const marker = JSON.parse(await readFile(join(appPath, 'Contents', 'Resources', 'nai-pixiv-handler.json'), 'utf8'));
+    assert.equal(marker.gatewayOrigin, 'http://127.0.0.1:3010');
+
+    calls.length = 0;
+    const okAgain = await ensurePixivSchemeHandler({
+      execFile,
+      platform: 'darwin',
+      nodePath: '/usr/local/bin/node',
+      gatewayUrl: 'http://127.0.0.1:3010',
+      appPath,
+      lsregisterPath: '/mock/lsregister',
+    });
+    assert.equal(okAgain, true);
+    assert.deepEqual(calls, [{ command: '/mock/lsregister', args: ['-f', appPath] }]);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });

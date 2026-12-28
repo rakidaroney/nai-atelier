@@ -1,7 +1,9 @@
 import { normalizeLanguage } from '../locales/index.mjs';
 import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { dirname, resolve } from 'node:path';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
@@ -23,10 +25,93 @@ export const MAX_PIXIV_CALLBACK_URL_LENGTH = 4096;
 export const PIXIV_LOGIN_ID_MAX_LENGTH = 64;
 export const PIXIV_SCHEME_NAME = 'pixiv';
 export const PIXIV_SCHEME_HANDLER_SCRIPT = 'pixiv-scheme-handler.mjs';
+export const MACOS_PIXIV_HANDLER_BUNDLE_ID = 'io.github.helloqun54321.naiatelier.pixiv-handler';
+export const MACOS_PIXIV_HANDLER_NAME = 'NAI Atelier Pixiv Handler';
+export const MACOS_LSREGISTER_PATH = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+const MACOS_HANDLER_MARKER = 'nai-pixiv-handler.json';
 const moduleDir = dirname(fileURLToPath(import.meta.url));
 
+const singleQuoteShell = value => `'${String(value).replace(/'/g, "'\\''")}'`;
+const escapeAppleScriptString = value => String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+const validatePixivCallbackGatewayOrigin = gatewayUrl => {
+  if (!gatewayUrl) return '';
+  const target = new URL(gatewayUrl);
+  if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1' || target.username || target.password || target.pathname !== '/' || target.search || target.hash) {
+    throw new Error('Pixiv 回调必须指向本机工坊');
+  }
+  return target.origin;
+};
+
+/** 构造 macOS `pixiv://` 回调处理器的 AppleScript 源码。仅转交 pixiv:// 给本机脚本，不落盘授权码。 */
+export const buildMacOsPixivSchemeAppleScript = ({
+  nodePath = process.execPath,
+  scriptPath = resolve(moduleDir, PIXIV_SCHEME_HANDLER_SCRIPT),
+  gatewayOrigin = 'http://127.0.0.1:3000',
+} = {}) => {
+  const safeOrigin = validatePixivCallbackGatewayOrigin(gatewayOrigin) || 'http://127.0.0.1:3000';
+  const prefix = `${singleQuoteShell(nodePath)} ${singleQuoteShell(scriptPath)} `;
+  const suffix = ` ${singleQuoteShell(safeOrigin)} </dev/null >/dev/null 2>&1 &`;
+  return [
+    'on open location this_URL',
+    `  if this_URL starts with "${PIXIV_SCHEME_NAME}://" then`,
+    `    do shell script "${escapeAppleScriptString(prefix)}" & quoted form of this_URL & "${escapeAppleScriptString(suffix)}"`,
+    '  end if',
+    'end open location',
+  ];
+};
+
+const ensureMacOsPixivSchemeHandler = async ({
+  execFile,
+  nodePath,
+  scriptPath,
+  gatewayOrigin,
+  appPath = join(homedir(), 'Applications', `${MACOS_PIXIV_HANDLER_NAME}.app`),
+  lsregisterPath = MACOS_LSREGISTER_PATH,
+} = {}) => {
+  const safeOrigin = gatewayOrigin || 'http://127.0.0.1:3000';
+  const markerContent = JSON.stringify({ version: 1, nodePath, scriptPath, gatewayOrigin: safeOrigin });
+  const markerPath = join(appPath, 'Contents', 'Resources', MACOS_HANDLER_MARKER);
+  const appParent = dirname(appPath);
+  const tempAppPath = join(appParent, `.nai-pixiv-handler-${process.pid}-${Date.now()}.app`);
+  try {
+    let upToDate = false;
+    try {
+      const existing = await readFile(markerPath, 'utf8');
+      upToDate = existing === markerContent;
+    } catch {
+      upToDate = false;
+    }
+    if (!upToDate) {
+      await mkdir(appParent, { recursive: true });
+      const scriptLines = buildMacOsPixivSchemeAppleScript({ nodePath, scriptPath, gatewayOrigin: safeOrigin });
+      const osacompileArgs = ['-o', tempAppPath, ...scriptLines.flatMap(line => ['-e', line])];
+      await execFile('/usr/bin/osacompile', osacompileArgs);
+      const plistPath = join(tempAppPath, 'Contents', 'Info.plist');
+      const urlTypesJson = JSON.stringify([{
+        CFBundleURLName: 'Pixiv Login Protocol',
+        CFBundleURLSchemes: [PIXIV_SCHEME_NAME],
+      }]);
+      await execFile('/usr/bin/plutil', ['-replace', 'CFBundleIdentifier', '-string', MACOS_PIXIV_HANDLER_BUNDLE_ID, plistPath]);
+      await execFile('/usr/bin/plutil', ['-replace', 'CFBundleName', '-string', MACOS_PIXIV_HANDLER_NAME, plistPath]);
+      await execFile('/usr/bin/plutil', ['-replace', 'LSUIElement', '-bool', 'YES', plistPath]);
+      await execFile('/usr/bin/plutil', ['-replace', 'CFBundleURLTypes', '-json', urlTypesJson, plistPath]);
+      await mkdir(join(tempAppPath, 'Contents', 'Resources'), { recursive: true });
+      await writeFile(join(tempAppPath, 'Contents', 'Resources', MACOS_HANDLER_MARKER), markerContent, 'utf8');
+      await execFile('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', tempAppPath]);
+      await rm(appPath, { recursive: true, force: true });
+      await rename(tempAppPath, appPath);
+    }
+    await execFile(lsregisterPath, ['-f', appPath]);
+    return true;
+  } catch {
+    await rm(tempAppPath, { recursive: true, force: true }).catch(() => {});
+    return false;
+  }
+};
+
 /**
- * 注册 pixiv:// URL 协议 → 本机 NAI Atelier 登录回调处理器（仅 Windows，HKCU 无需管理员）。
+ * 注册 pixiv:// URL 协议 → 本机 NAI Atelier 登录回调处理器（Windows 用 HKCU 注册表；macOS 用 ~/Applications 下的轻量 .app + LaunchServices，均无需管理员）。
  * Pixiv 登录成功后通过 pixiv://account/login?code=… 回调（custom scheme 流程，
  * 旧流程为 app-api.pixiv.net HTTPS callback 白页）；未注册协议时浏览器无法处理，
  * 登录会卡在空白页。注册幂等，失败返回 false 且不阻断登录（退回地址栏监听/手动粘贴）。
@@ -35,16 +120,19 @@ export const ensurePixivSchemeHandler = async ({
   execFile = promisify(nodeExecFile),
   platform = process.platform,
   nodePath = process.execPath,
-  gatewayUrl = process.env.NAI_PACKAGED === '1' ? process.env.NAI_GATEWAY_URL : '',
+  gatewayUrl = process.env.NAI_PACKAGED === '1'
+    ? process.env.NAI_GATEWAY_URL
+    : (process.env.NAI_GATEWAY_URL || (process.env.NAI_GATEWAY_PORT ? `http://127.0.0.1:${process.env.NAI_GATEWAY_PORT}` : '')),
+  appPath,
+  lsregisterPath,
 } = {}) => {
-  if (platform !== 'win32') return false;
+  if (platform !== 'win32' && platform !== 'darwin') return false;
   const scriptPath = resolve(moduleDir, PIXIV_SCHEME_HANDLER_SCRIPT);
-  let callbackTarget = '';
-  if (gatewayUrl) {
-    const target = new URL(gatewayUrl);
-    if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1' || target.username || target.password || target.pathname !== '/' || target.search || target.hash) throw new Error('Pixiv 回调必须指向本机工坊');
-    callbackTarget = ` "${target.origin}"`;
+  const gatewayOrigin = validatePixivCallbackGatewayOrigin(gatewayUrl);
+  if (platform === 'darwin') {
+    return ensureMacOsPixivSchemeHandler({ execFile, nodePath, scriptPath, gatewayOrigin, appPath, lsregisterPath });
   }
+  const callbackTarget = gatewayOrigin ? ` "${gatewayOrigin}"` : '';
   const command = `"${nodePath}" "${scriptPath}" "%1"${callbackTarget}`;
   const schemeKey = `HKCU\\Software\\Classes\\${PIXIV_SCHEME_NAME}`;
   const commands = [
